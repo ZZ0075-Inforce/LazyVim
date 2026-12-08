@@ -152,6 +152,14 @@ return {
         if not called or res == nil then
           return nil
         end
+        -- Windows 會重用 PID：持有者 nvim 沒跑到 VimLeavePre 就結束（當掉、強制關閉）時，
+        -- 鎖檔裡的 PID 之後可能被別的程式拿去用，光看「還活著」會把過期的鎖當成有效，
+        -- 這個 workspace 從此不再啟動 jdtls（2026-12-08 LawPL 的鎖指向 ssh.exe）。
+        -- 所以再確認那個 PID 真的是 nvim。
+        local got, info = pcall(vim.api.nvim_get_proc, pid)
+        if got and type(info) == "table" and not tostring(info.name or ""):lower():match("^nvim") then
+          return nil
+        end
         return pid
       end
 
