@@ -112,7 +112,15 @@ return {
       --
       -- 沒有現成機制能擋：jdtls 根本不碰 Eclipse 的 .metadata/.lock（那個檔的 mtime
       -- 停在幾個月前，索引目錄卻是當天），而 nvim-jdtls 的 server 重用只在單一 nvim
-      -- 實例內有效。所以只能自己在 start_or_attach 前面加一道 PID lock。
+      -- 實例內有效。所以只能自己在 start_or_attach 前面加一道鎖。
+      --
+      -- Windows 用作業系統層的檔案鎖：持有者以 CreateFileW 打開鎖檔、共用模式只給讀，
+      -- handle 留到 nvim 結束都不關；別的行程再開會得到 ERROR_SHARING_VIOLATION（32）。
+      -- 持有者不管怎麼結束（正常退出、當掉、被強制關閉、關掉 pane），Windows 都會收回
+      -- handle，所以不會留下過期的鎖。舊做法是鎖檔記 PID、VimLeavePre 才刪：nvim 沒跑到
+      -- VimLeavePre 就留下過期鎖，PID 又被 Windows 重用時會誤判成有效，那個 workspace 就
+      -- 再也不啟動 jdtls（2026-12-08 LawPL 的鎖指向 ssh.exe，jdtls 停了四天）。
+      -- 鎖檔內容仍寫 PID，只拿來在通知裡指出是哪個 nvim。非 Windows 沿用 PID 判斷。
       --
       -- 已知限制：這只擋 nvim 之間。Eclipse IDE 開同一個 workspace 一樣會踩
       -- （eclipse.jdt.ls#3370 至今未解），但它用的是 Java FileLock，Lua 這邊沒有
@@ -163,6 +171,51 @@ return {
         return pid
       end
 
+      -- Windows 的檔案鎖。拿到回傳 handle（呼叫端要留著、不能關）；拿不到回傳 nil 與
+      -- GetLastError 的錯誤碼。沒有 ffi 或不是 Windows 時 win_lock 為 nil，改走 PID 判斷。
+      local win_lock
+      if vim.fn.has("win32") == 1 then
+        local has_ffi, ffi = pcall(require, "ffi")
+        if has_ffi then
+          -- 逐條 pcall：別的 plugin 先宣告過同名函式時 cdef 會報 redefine，沿用它的就好
+          for _, decl in ipairs({
+            "void* CreateFileW(const uint16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);",
+            "int WriteFile(void*, const char*, uint32_t, uint32_t*, void*);",
+            "uint32_t GetLastError(void);",
+            "int MultiByteToWideChar(uint32_t, uint32_t, const char*, int, uint16_t*, int);",
+          }) do
+            pcall(ffi.cdef, decl)
+          end
+          local k32 = ffi.C
+          local INVALID_HANDLE = ffi.cast("void*", -1)
+          win_lock = function(path)
+            local n = k32.MultiByteToWideChar(65001, 0, path, -1, nil, 0) -- CP_UTF8
+            local wpath = ffi.new("uint16_t[?]", n)
+            k32.MultiByteToWideChar(65001, 0, path, -1, wpath, n)
+            -- GENERIC_READ|GENERIC_WRITE；FILE_SHARE_READ（別人能讀 PID、不能再開來寫）；
+            -- CREATE_ALWAYS（截掉舊內容）；FILE_ATTRIBUTE_NORMAL
+            local h = k32.CreateFileW(wpath, 0xC0000000, 0x1, nil, 2, 0x80, nil)
+            if h == INVALID_HANDLE then
+              return nil, k32.GetLastError()
+            end
+            local pid = tostring(vim.uv.os_getpid()) .. "\n"
+            k32.WriteFile(h, pid, #pid, ffi.new("uint32_t[1]"), nil)
+            return h
+          end
+        end
+      end
+
+      -- 通知用：「PID 1234，nvim.exe」；查不到 PID 時只說是別的程式
+      local function describe(pid)
+        if not pid then
+          return "PID 不明"
+        end
+        local got, info = pcall(vim.api.nvim_get_proc, pid)
+        local name = got and type(info) == "table" and info.name or "?"
+        return ("PID %d，%s"):format(pid, name)
+      end
+
+      -- data_dir → true（PID 鎖）或 Windows 檔案 handle（留著不關，nvim 結束時由 OS 收回）
       local held = {}
       local notified = {}
 
@@ -170,8 +223,9 @@ return {
         desc = "釋放本實例持有的 jdtls workspace 鎖",
         callback = function()
           local me = vim.uv.os_getpid()
-          for dir in pairs(held) do
-            if read_lock_pid(dir) == me then
+          for dir, h in pairs(held) do
+            -- 只清 PID 鎖；Windows 檔案鎖的 handle 由 OS 收回，鎖檔留著無妨
+            if h == true and read_lock_pid(dir) == me then
               os.remove(lock_file(dir))
             end
           end
@@ -192,10 +246,32 @@ return {
           -- 兩種模式都要擋：Eclipse workspace 固然會撞，fallback 的 cache workspace
           -- （cache/jdtls/<project_name>/workspace）只隔離「不同專案」，同一專案開兩個
           -- nvim 仍然解析到同一路徑，一樣會並行寫索引。
-          if data_dir then
+          -- 本實例已經持有就直接往下：Windows 檔案鎖連自己再開一次也會被拒，不能重檢
+          if data_dir and not held[data_dir] then
             vim.fn.mkdir(data_dir, "p") -- 放鎖檔用；jdtls 本來也會建這個目錄
-            local holder = lock_holder(data_dir)
-            if holder then
+            local blocked, holder = false, nil
+            local h, err = nil, nil
+            if win_lock then
+              h, err = win_lock(lock_file(data_dir))
+            end
+            if h then
+              held[data_dir] = h
+            elseif err == 32 then -- ERROR_SHARING_VIOLATION：另一個行程開著鎖檔
+              blocked, holder = true, read_lock_pid(data_dir)
+            else
+              -- 非 Windows，或 CreateFileW 因其他原因失敗：退回 PID 判斷
+              holder = lock_holder(data_dir)
+              blocked = holder ~= nil
+              if not blocked then
+                local f = io.open(lock_file(data_dir), "w")
+                if f then
+                  f:write(tostring(vim.uv.os_getpid()), "\n")
+                  f:close()
+                  held[data_dir] = true
+                end
+              end
+            end
+            if blocked then
               -- LazyVim 會直接呼叫一次再掛 FileType autocmd，之後每開一個 java 檔都會
               -- 再進來一次，所以同一個 workspace 只通知一次，否則洗版。
               if not notified[data_dir] then
@@ -203,20 +279,14 @@ return {
                 -- cache workspace 的 basename 固定是 "workspace"，認不出專案，改用 root_dir
                 local label = config.root_dir and vim.fs.basename(config.root_dir) or data_dir
                 vim.notify(
-                  ("jdtls: %s 已被另一個 nvim (PID %d) 持有，本視窗不啟動 Java LSP。\n同時開兩個會並行寫索引，會寫壞索引並導致 OOM。"):format(
+                  ("jdtls: %s 已被另一個 nvim（%s）持有，本視窗不啟動 Java LSP。\n要在這個視窗用，先關掉那個 nvim 再重開這裡。\n同時開兩個會並行寫索引，會寫壞索引並導致 OOM。"):format(
                     label,
-                    holder
+                    describe(holder)
                   ),
                   vim.log.levels.WARN
                 )
               end
               return
-            end
-            local f = io.open(lock_file(data_dir), "w")
-            if f then
-              f:write(tostring(vim.uv.os_getpid()), "\n")
-              f:close()
-              held[data_dir] = true
             end
           end
           return start_or_attach(config, ...)
